@@ -1,0 +1,4 @@
+#!/bin/sh
+# Take a screenshot. D-Bus starts the background service if it isn't running yet.
+exec gdbus call --session --dest dev.freezeshot --object-path /dev/freezeshot \
+    --method org.freedesktop.Application.Activate '{}' >/dev/null
