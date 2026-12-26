@@ -7,7 +7,7 @@
 
 The result is copied and saved. Clicking the popup opens it for drawing.
 Runs as a D-Bus service (dev.freezeshot) so it opens instantly; the freezeshot command triggers it.
-Settings: ~/.config/freezeshot/config.ini
+The first use asks where to save. Settings: `freezeshot settings` or ~/.config/freezeshot/config.ini
 """
 import configparser
 import ctypes
@@ -16,6 +16,7 @@ import math
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -28,11 +29,13 @@ gi.require_version("Gdk", "4.0")
 gi.require_version("Gsk", "4.0")
 gi.require_version("Graphene", "1.0")
 gi.require_version("Gtk4LayerShell", "1.0")
-from gi.repository import Gdk, GdkPixbuf, GLib, Graphene, Gsk, Gtk, Pango  # noqa: E402
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Graphene, Gsk, Gtk, Pango  # noqa: E402
 from gi.repository import Gtk4LayerShell as Layer  # noqa: E402
 
 CONFIG = os.path.join(GLib.get_user_config_dir(), "freezeshot", "config.ini")
-DEFAULTS = {"save_dir": "~/Pictures/Screenshots", "accent": "#7aa2f7", "accent2": "#bb9af7"}
+PICTURES = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES) or os.path.expanduser("~/Pictures")
+# An empty save_dir means: only copy
+DEFAULTS = {"save_dir": os.path.join(PICTURES, "Screenshots"), "accent": "#7aa2f7", "accent2": "#bb9af7"}
 COLORS = ["#f7768e", "#e0af68", "#9ece6a", "#7aa2f7", "#ffffff"]
 TOOLS = [("pen", "✎", "Pen (P)"), ("arrow", "↗", "Arrow (A)"), ("box", "▢", "Box (B)"), ("hide", "▦", "Hide (H)")]
 DIM = 0.45
@@ -48,6 +51,17 @@ window.freezeshot { background: transparent; }
 }
 .pill { padding: 8px 18px; font-size: 14px; }
 .tools { padding: 6px; }
+window.setup { background: #1a1b26; color: #c0caf5; }
+.setup .title { font-size: 24px; font-weight: 800; }
+.setup .dim { color: #7a84ad; font-size: 13px; }
+.setup .error { color: #f7768e; font-size: 13px; }
+.setup button { border: none; box-shadow: none; background: #24283b; color: #c0caf5; border-radius: 12px; }
+.setup button:hover { background: #2c3149; }
+.setup button.choice { padding: 14px 18px; border: 2px solid transparent; }
+.setup button.choice:checked { border-color: ACCENT_1; background: #2c3149; }
+.setup button.choice .name { font-size: 15px; font-weight: 700; }
+.setup button.go { background: ACCENT_1; color: #1a1b26; font-weight: 700; padding: 10px 26px; }
+.setup button.go:hover { background: ACCENT_2; }
 .tools button {
   min-width: 38px; min-height: 38px; padding: 0; border: none; box-shadow: none;
   border-radius: 9px; background: transparent; color: #c0caf5;
@@ -69,6 +83,19 @@ def settings():
     except configparser.Error as e:
         print(f"ignoring {CONFIG}: {e}", file=sys.stderr)
     return parser["freezeshot"]
+
+
+def save_settings(**changes):
+    config = settings()
+    config.update(changes)
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    with open(CONFIG, "w") as f:
+        config.parser.write(f)
+
+
+def tilde(path):
+    home = os.path.expanduser("~")
+    return "~" + path[len(home):] if path == home or path.startswith(home + "/") else path
 
 
 def notify(*args):
@@ -361,6 +388,102 @@ class View(Gtk.Widget):
         return write
 
 
+class Setup(Gtk.Window):
+    """Asks where screenshots should go. Shown on first use and by `freezeshot settings`."""
+
+    def __init__(self, app, first, done):
+        super().__init__(application=app, title="freezeshot", resizable=False)  # fixed size: Hyprland floats it
+        self.add_css_class("setup")
+        self.done = done
+        saved = settings()["save_dir"]
+        standard = DEFAULTS["save_dir"]
+        self.folder = os.path.expanduser(saved) if saved else standard
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, width_request=500,
+                      margin_top=30, margin_bottom=26, margin_start=32, margin_end=32)
+        box.append(self.text("Where should your screenshots go?", "title"))
+        box.append(self.text("They are always copied, so you can paste them right away.", "dim"))
+        spacer = Gtk.Box(height_request=6)
+        box.append(spacer)
+
+        custom = bool(saved) and self.folder != standard
+        self.standard = self.choice(box, "Screenshots folder", tilde(standard))
+        self.other = self.choice(box, "Another folder…", tilde(self.folder) if custom else "Pick one yourself")
+        self.nowhere = self.choice(box, "Nowhere", "Only copy, don't save a file")
+        (self.nowhere if not saved else self.other if custom else self.standard).set_active(True)
+        self.other.connect("clicked", lambda *_: self.browse())
+
+        self.error = self.text("", "error")
+        self.error.set_visible(False)
+        box.append(self.error)
+        row = Gtk.Box(spacing=12, margin_top=10)
+        tip = self.text("Change it later with: freezeshot settings" if first else "", "dim")
+        tip.set_hexpand(True)
+        row.append(tip)
+        go = Gtk.Button(label="Take a screenshot" if first else "Save")
+        go.add_css_class("go")
+        go.connect("clicked", lambda *_: self.accept())
+        row.append(go)
+        box.append(row)
+        self.set_child(box)
+        self.set_default_widget(go)
+        go.grab_focus()
+
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", lambda _c, key, *_: key == Gdk.KEY_Escape and (self.close() or True))
+        self.add_controller(keys)
+
+    @staticmethod
+    def text(label, css):
+        widget = Gtk.Label(label=label, xalign=0, wrap=True, max_width_chars=50)
+        widget.add_css_class(css)
+        return widget
+
+    def choice(self, box, name, detail):
+        lines = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        lines.append(self.text(name, "name"))
+        button = Gtk.ToggleButton(child=lines, group=getattr(self, "standard", None))
+        button.detail = self.text(detail, "dim")
+        lines.append(button.detail)
+        button.add_css_class("choice")
+        box.append(button)
+        return button
+
+    def browse(self):
+        start = self.folder
+        while not os.path.isdir(start):
+            start = os.path.dirname(start)
+        dialog = Gtk.FileDialog(title="Save screenshots in", initial_folder=Gio.File.new_for_path(start))
+        dialog.select_folder(self, None, self.picked)
+
+    def picked(self, dialog, result):
+        try:
+            self.pick(dialog.select_folder_finish(result).get_path())
+        except GLib.Error:  # cancelled
+            if self.other.detail.get_label() == "Pick one yourself":
+                self.standard.set_active(True)
+
+    def pick(self, path):
+        self.folder = path
+        self.other.detail.set_label(tilde(path))
+        self.error.set_visible(False)
+
+    def accept(self):
+        folder = "" if self.nowhere.get_active() else self.folder if self.other.get_active() else DEFAULTS["save_dir"]
+        if folder:
+            try:
+                os.makedirs(folder, exist_ok=True)
+                with tempfile.TemporaryFile(dir=folder):
+                    pass
+            except OSError as e:
+                self.error.set_label(f"Can't save there: {e.strerror}")
+                self.error.set_visible(True)
+                return
+        save_settings(save_dir=tilde(folder))
+        self.close()
+        self.done()
+
+
 class App(Gtk.Application):
     def __init__(self):
         super().__init__(application_id="dev.freezeshot")
@@ -373,7 +496,27 @@ class App(Gtk.Application):
         self.css = Gtk.CssProvider()
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(), self.css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.setup = None
+        action = Gio.SimpleAction(name="settings")
+        action.connect("activate", lambda *_: self.show_setup())
+        self.add_action(action)
         self.build()
+
+    def load_css(self):
+        config = settings()
+        css = CSS.replace("ACCENT_1", config["accent"]).replace("ACCENT_2", config["accent2"])
+        self.css.load_from_data(css.encode())
+        return config
+
+    def show_setup(self, first=False):
+        if self.win.get_visible():
+            return
+        if not self.setup:
+            self.load_css()
+            # Leave the window time to disappear before the first screenshot
+            self.setup = Setup(self, first, lambda: first and GLib.timeout_add(350, self.capture))
+            self.setup.connect("close-request", lambda *_: setattr(self, "setup", None))
+        self.setup.present()
 
     def build(self):
         self.win = win = Gtk.Window(application=self, decorated=False)
@@ -442,6 +585,12 @@ class App(Gtk.Application):
     # --- life cycle
 
     def do_activate(self):
+        if not os.path.exists(CONFIG):
+            self.show_setup(first=True)
+        else:
+            self.capture()
+
+    def capture(self):
         if self.busy or self.win.get_visible():
             return
         self.busy = True
@@ -459,9 +608,7 @@ class App(Gtk.Application):
     def open(self, frame):
         self.busy = False
         if frame:
-            config = settings()
-            css = CSS.replace("ACCENT_1", config["accent"]).replace("ACCENT_2", config["accent2"])
-            self.css.load_from_data(css.encode())
+            config = self.load_css()
             self.view.load(frame, config["accent"])
             for monitor in Gdk.Display.get_default().get_monitors():
                 if monitor.get_connector() == frame["monitor"]:
@@ -496,7 +643,9 @@ class App(Gtk.Application):
         self.close()
 
         def work():
-            folder = os.path.expanduser(settings()["save_dir"])
+            save_dir = settings()["save_dir"]
+            # Only copying? The popup still needs a file for its preview, so keep one until it closes.
+            folder = os.path.expanduser(save_dir) if save_dir else GLib.get_user_runtime_dir()
             stem = path = os.path.join(folder, time.strftime("%Y-%m-%d_%H-%M-%S"))
             n = 1
             while os.path.exists(path + ".png"):
@@ -510,9 +659,13 @@ class App(Gtk.Application):
                     subprocess.run(["wl-copy", "-t", "image/png"], stdin=f, check=True)
             except Exception as e:
                 notify("-u", "critical", "Screenshot failed", str(e) or type(e).__name__)
+                if not save_dir and os.path.exists(path):
+                    os.remove(path)
                 return
             clicked = notify("-t", "4000", "-i", path, "-h", "string:x-dunst-stack-tag:freezeshot",
-                             "-A", "default=Draw", "Copied", f"{width} × {height}\nClick to draw on it")
+                             "-A", "default=Draw", "Copied and saved" if save_dir else "Copied", f"{width} × {height}\nClick to draw on it")
+            if not save_dir:
+                os.remove(path)
             if clicked == "default":
                 GLib.idle_add(self.reopen, frame, selection, shapes)
 

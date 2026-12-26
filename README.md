@@ -1,7 +1,7 @@
 # freezeshot
 
 A fast screenshot tool for [Hyprland](https://hypr.land). Press a key, the screen freezes, drag an area or click a
-window. It is copied and saved the moment you let go.
+window. It is copied, and saved where you like, the moment you let go.
 
 | Do this | To get |
 |---|---|
@@ -55,7 +55,10 @@ Clicking the popup needs a notification daemon with actions, such as dunst, mako
 
 ## Settings
 
-Copy `config.example.ini` to `~/.config/freezeshot/config.ini` to change the folder and colours.
+The first time you use it, freezeshot asks where to save: your screenshots folder, a folder you pick, or nowhere (only
+copy). Run `freezeshot settings` to change that later.
+
+The colours are in `~/.config/freezeshot/config.ini`; see `config.example.ini`.
 
 ## Update and remove
 
